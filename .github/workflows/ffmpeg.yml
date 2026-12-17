@@ -1,0 +1,82 @@
+name: FFmpeg extension
+
+# Build the media3-decoder-ffmpeg AAR and publish a GitHub Release.
+# Trigger manually via Actions or: gh workflow run ffmpeg.yml -f rebuild=1
+on:
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Rebuild counter for the tag (starts at 1)
+        required: true
+        default: "1"
+      publish:
+        description: Publish the release
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Release tag
+        id: tag
+        env:
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          [[ "${REBUILD}" =~ ^[1-9][0-9]*$ ]] || { echo "The rebuild number is not a positive number" >&2; exit 1; }
+          ffmpeg="$(sed -n 's/^FFMPEG_VERSION="\(.*\)"$/\1/p' ffmpeg/build_ffmpeg.sh)"
+          media3="$(sed -n 's/^MEDIA3_TAG="\(.*\)"$/\1/p' ffmpeg/build_ffmpeg.sh)"
+          tag="ffmpeg-${ffmpeg}-media3-${media3}-${REBUILD}"
+          if gh release view "${tag}" > /dev/null 2>&1; then
+            echo "The release ${tag} exists. Give a new rebuild number." >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "aar=media3-decoder-ffmpeg-${media3}" >> "${GITHUB_OUTPUT}"
+
+      - name: JDK 21 and work folder
+        run: |
+          echo "CINELLE_FFMPEG_WORK=${RUNNER_TEMP}/cinelle-ffmpeg" >> "${GITHUB_ENV}"
+          echo "JAVA_HOME=${JAVA_HOME_21_X64}" >> "${GITHUB_ENV}"
+          echo "${JAVA_HOME_21_X64}/bin" >> "${GITHUB_PATH}"
+
+      - name: Build
+        run: bash ffmpeg/build_ffmpeg.sh
+
+      - name: Build logs
+        if: failure()
+        run: tail -n 100 "${CINELLE_FFMPEG_WORK}"/logs/*.log
+
+      - name: SHA-256 files
+        working-directory: out/ffmpeg
+        run: |
+          for asset in "${{ steps.tag.outputs.aar }}.aar" "${{ steps.tag.outputs.aar }}-symbols.zip"; do
+            sha256sum "${asset}" > "${asset}.sha256"
+          done
+          cat ./*.sha256
+
+      - name: Release
+        if: inputs.publish
+        working-directory: out/ffmpeg
+        run: |
+          {
+            echo "Media3 FFmpeg audio decoder AAR built with ffmpeg/build_ffmpeg.sh (commit ${GITHUB_SHA}, run ${GITHUB_RUN_ID})."
+            echo "FFmpeg is licensed under LGPL 2.1+; the Media3 extension is licensed under Apache 2.0."
+            echo
+            echo '```text'
+            cat build.txt
+            echo '```'
+          } > notes.md
+          gh release create "${{ steps.tag.outputs.tag }}" --target "${GITHUB_SHA}" \
+            --title "${{ steps.tag.outputs.tag }}" --notes-file notes.md \
+            "${{ steps.tag.outputs.aar }}.aar" "${{ steps.tag.outputs.aar }}.aar.sha256" \
+            "${{ steps.tag.outputs.aar }}-symbols.zip" "${{ steps.tag.outputs.aar }}-symbols.zip.sha256"

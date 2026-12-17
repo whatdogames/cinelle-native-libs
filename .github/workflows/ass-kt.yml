@@ -1,0 +1,86 @@
+name: ass-kt
+
+# Build the ass-kt AAR and publish a GitHub Release with its source archives.
+# Trigger manually via Actions or: gh workflow run ass-kt.yml -f rebuild=1
+on:
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Rebuild counter for the tag (starts at 1)
+        required: true
+        default: "1"
+      publish:
+        description: Publish the release
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Release tag
+        id: tag
+        env:
+          REBUILD: ${{ inputs.rebuild }}
+        run: |
+          [[ "${REBUILD}" =~ ^[1-9][0-9]*$ ]] || { echo "The rebuild number is not a positive number" >&2; exit 1; }
+          version="$(sed -n 's/^VERSION="\(.*\)"$/\1/p' ass-kt/build_ass_kt.sh)"
+          tag="ass-kt-${version}-${REBUILD}"
+          if gh release view "${tag}" > /dev/null 2>&1; then
+            echo "The release ${tag} exists. Give a new rebuild number." >&2
+            exit 1
+          fi
+          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
+          echo "aar=ass-kt-${version}" >> "${GITHUB_OUTPUT}"
+
+      - name: Autotools, JDK 21, and work folder
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q autoconf automake libtool libtool-bin gperf gettext autopoint pkg-config zlib1g-dev
+          echo "CINELLE_ASSKT_WORK=${RUNNER_TEMP}/cinelle-asskt" >> "${GITHUB_ENV}"
+          echo "JAVA_HOME=${JAVA_HOME_21_X64}" >> "${GITHUB_ENV}"
+          echo "${JAVA_HOME_21_X64}/bin" >> "${GITHUB_PATH}"
+
+      - name: Build
+        run: bash ass-kt/build_ass_kt.sh
+
+      - name: Build logs
+        if: failure()
+        run: tail -n 100 "${CINELLE_ASSKT_WORK}"/logs/*.log
+
+      - name: SHA-256 files
+        working-directory: out/ass-kt
+        run: |
+          for asset in "${{ steps.tag.outputs.aar }}.aar" "${{ steps.tag.outputs.aar }}-symbols.zip"; do
+            sha256sum "${asset}" > "${asset}.sha256"
+          done
+          (cd sources && sha256sum ./*.tar.xz | sed 's|  \./|  |') > "${{ steps.tag.outputs.aar }}-sources.sha256"
+          cat ./*.sha256
+
+      - name: Release
+        if: inputs.publish
+        working-directory: out/ass-kt
+        run: |
+          {
+            echo "ass-kt AAR built with ass-kt/build_ass_kt.sh (commit ${GITHUB_SHA}, run ${GITHUB_RUN_ID})."
+            echo "libass.so statically links FriBidi (LGPL 2.1+). All upstream licences are in ass-kt/licenses/."
+            echo "The attached .tar.xz files are the pinned source archives used for this build."
+            echo
+            echo '```text'
+            cat build.txt
+            echo '```'
+          } > notes.md
+          gh release create "${{ steps.tag.outputs.tag }}" --target "${GITHUB_SHA}" \
+            --title "${{ steps.tag.outputs.tag }}" --notes-file notes.md \
+            "${{ steps.tag.outputs.aar }}.aar" "${{ steps.tag.outputs.aar }}.aar.sha256" \
+            "${{ steps.tag.outputs.aar }}-symbols.zip" "${{ steps.tag.outputs.aar }}-symbols.zip.sha256" \
+            "${{ steps.tag.outputs.aar }}-sources.sha256" sources/*.tar.xz
